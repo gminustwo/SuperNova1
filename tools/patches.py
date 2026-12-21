@@ -254,6 +254,71 @@ MOVED = {
 }
 
 
+# Audio uses the full NSO identity. Every entry names both instruction
+# locations and verifies the operands before emitting a runtime call.
+_AUDIO_IDS = ('0b4724e22d51a00b3e608fb0a1357d3af8228278', '9d08cadcbcc1cea428381745291f8bc2b0b13f4e')
+_AUDIO = (
+    (0x374a0, 0x374a0, 0xa9bd7bfd, 'jas'),
+    (0x2738fc, 0x274ba4, (0x94000011, 0x9400000f), 'movie'),
+    (0x2738d0, 0x274b78, 0xaa1f03e0, 'idle'),
+    (0x2738e4, 0x274b8c, 0xaa1f03e0, 'idle'),
+    (0x86fc4, 0x83994, 0x92703e48, 'voice'),
+    (0x88210, 0x84be0, 0x8b100448, 'pcm'),
+    (0x8b6bc, 0x8808c, 0xb9527268, 'master'),
+    (0x38a24, 0x38a24, 0xd28000e8, 'subframes'),
+    (0x38af0, 0x38af0, (0x9402f8a4, 0x9402f7bc), 'allocation'),
+    (0x38b48, 0x38b48, 0x52811801, 'dma_size'),
+    (0x12aef0, 0x12b6e0, 0xf140069f, 'flush'),
+    (0x11bdb0, 0x11a4d0, (0x941372a0, 0x94137d68), 'wait'),
+    (0x11bf5c, 0x11a67c, (0x97fff468, 0x97fffae4), 'rearm'),
+    (0xa2404, 0xa1044, (0x9401aa16, 0x9401af4a), 'scene'),
+    (0xa2448, 0xa1088, 0xf9402a60, 'join'),
+    (0x56f0c4, 0x5702f4, 0xaa1903e3, 'size3'),
+    (0x56f10c, 0x57033c, 0xaa1903e3, 'size3'),
+    (0x56f148, 0x570378, 0xb201f3e8, 'size25'),
+    (0x56f14c, 0x57037c, 0xd376d6ca, 'size10'),
+    (0x56f174, 0x5703a4, 0xd377dad8, 'size24'),
+)
+
+
+def audio_hook(version, word, kind):
+    def patch(gen, a):
+        expected = word[version] if isinstance(word, tuple) else word
+        if gen.word(a) != expected:
+            raise ValueError(f'Unexpected SMG1 audio instruction at {a:#x} ({kind})')
+        original = own(gen, a)
+        low = 'rt_jdsp_low()'
+        decl = 'extern uint32_t rt_jdsp_low(void); '
+        if kind in ('jas', 'movie', 'idle'):
+            op = ('jas', 'movie', 'idle').index(kind) + 3
+            return f'{{ extern void rt_jdsp_tick(Cpu *, uint32_t); rt_jdsp_tick(c, {op}); }} ' + original
+        if kind in ('voice', 'pcm', 'master'):
+            op = ('voice', 'pcm', 'master').index(kind)
+            return f'{{ extern void rt_jdsp_tick(Cpu *, uint32_t); rt_jdsp_tick(c, {op}); }} ' + original
+        if kind == 'wait':
+            return '{ extern uint32_t rt_jdsp_wait(uint64_t); if (!rt_jdsp_wait(c->x[21])) { ' + original + ' } }'
+        if kind == 'rearm':
+            return unless('rt_jdsp_rearm')(gen, a)
+        if kind == 'scene':
+            return unless('rt_jdsp_low')(gen, a)
+        if kind == 'join':
+            # Run the same call after updateScene. Re-read the owner even on pause/reset.
+            call = own(gen, a - 0x44)
+            return '{ ' + decl + 'if (rt_jdsp_low()) { c->x[0] = LD64(c->x[19]+64); if (c->x[0]) { ' + call + ' } } } ' + original
+        if kind == 'allocation':
+            return '{ ' + decl + 'if (rt_jdsp_low()) c->x[0] = 2240; } ' + original
+        if kind == 'flush':
+            return ('{ ' + decl + 'if (rt_jdsp_low() && (c->x[20]==952 || c->x[20]==960) && '
+                    'LD8(c->x[19]+0x620)==4) (void)subs64(c,c->x[20],952); else { ' + original + ' } }')
+        if kind.startswith('size'):
+            reg = kind[4:]
+            change = f'if ({low} && c->x[22]==6 && LD32(c->x[19]+0x4f8)==4) c->x[{reg}] /= 16;'
+        else:
+            change = f'if ({low}) ' + ('c->x[8]=1;' if kind == 'subframes' else 'c->x[1]=320;')
+        return original + ' { ' + decl + change + ' }'
+    return patch
+
+
 def select(build_id, base):
     """The patches of the module with this build id, loaded at base (none for another version, or the SDK)"""
     PATCHES.clear()
@@ -268,4 +333,10 @@ def select(build_id, base):
             a = base + here(off)
             assert a not in PATCHES, hex(off)
             PATCHES[a] = f
+    if build_id in _AUDIO_IDS:
+        v = _AUDIO_IDS.index(build_id)
+        for old, new, word, kind in _AUDIO:
+            addr = base + (old, new)[v]
+            assert addr not in PATCHES
+            PATCHES[addr] = audio_hook(v, word, kind)
     return len(PATCHES)
